@@ -2,12 +2,13 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -41,9 +42,8 @@ struct DaemonState {
     config: DaemonConfig,
     active_preset: Option<String>,
     is_on: bool,
-    pw_module_id: Option<String>,
+    pw_child: Option<std::process::Child>,
 }
-
 fn get_socket_path() -> PathBuf {
     let xdg_runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(xdg_runtime).join(SOCKET_PATH_SUFFIX)
@@ -51,7 +51,6 @@ fn get_socket_path() -> PathBuf {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-
     match cli.command {
         Commands::Daemon => run_daemon(),
         cmd => send_command(cmd),
@@ -86,7 +85,7 @@ fn run_daemon() -> Result<()> {
         config,
         active_preset: None,
         is_on: true,
-        pw_module_id: None,
+        pw_child: None,
     }));
 
     let socket_path = get_socket_path();
@@ -107,14 +106,9 @@ fn run_daemon() -> Result<()> {
                     let mut buffer = String::new();
                     
                     if reader.read_line(&mut buffer).is_ok() && !buffer.trim().is_empty() {
-                        match serde_json::from_str::<Commands>(&buffer) {
-                            Ok(cmd) => {
-                                let response = handle_command(cmd, state_clone);
-                                let _ = stream.write_all(format!("{}\n", response).as_bytes());
-                            }
-                            Err(e) => {
-                                let _ = stream.write_all(format!("Error parsing command: {}\n", e).as_bytes());
-                            }
+                        if let Ok(cmd) = serde_json::from_str::<Commands>(&buffer) {
+                            let response = handle_command(cmd, state_clone);
+                            let _ = stream.write_all(format!("{}\n", response).as_bytes());
                         }
                     }
                 });
@@ -129,11 +123,7 @@ fn handle_command(cmd: Commands, state: Arc<Mutex<DaemonState>>) -> String {
     let mut st = state.lock().unwrap();
     match cmd {
         Commands::CurrentPreset => {
-            if !st.is_on {
-                "Equalizer is OFF".to_string()
-            } else {
-                st.active_preset.clone().unwrap_or_else(|| "None".to_string())
-            }
+            if !st.is_on { "Equalizer is OFF".to_string() } else { st.active_preset.clone().unwrap_or_else(|| "None".to_string()) }
         }
         Commands::Toggle { preset_name } => {
             if Some(&preset_name) == st.active_preset.as_ref() && st.is_on {
@@ -150,18 +140,10 @@ fn handle_command(cmd: Commands, state: Arc<Mutex<DaemonState>>) -> String {
                 format!("Toggled preset to: {}", preset_name)
             }
         }
-        Commands::Off => {
-            st.is_on = false;
-            apply_eq(&mut st);
-            "Equalizer turned OFF".to_string()
-        }
+        Commands::Off => { st.is_on = false; apply_eq(&mut st); "Equalizer turned OFF".to_string() }
         Commands::On => {
-            if st.active_preset.is_none() {
-                return "No preset selected to turn on".to_string();
-            }
-            st.is_on = true;
-            apply_eq(&mut st);
-            "Equalizer turned ON".to_string()
+            if st.active_preset.is_none() { return "No preset selected to turn on".to_string(); }
+            st.is_on = true; apply_eq(&mut st); "Equalizer turned ON".to_string()
         }
         Commands::ListPresets => {
             let presets: Vec<String> = st.config.presets.keys().cloned().collect();
@@ -170,49 +152,82 @@ fn handle_command(cmd: Commands, state: Arc<Mutex<DaemonState>>) -> String {
         Commands::ShowConfig { preset_name } => {
             if let Some(path) = st.config.presets.get(&preset_name) {
                 fs::read_to_string(path).unwrap_or_else(|_| "Failed to read file".to_string())
-            } else {
-                "Preset not found".to_string()
-            }
+            } else { "Preset not found".to_string() }
         }
         _ => "Invalid command".to_string(),
     }
 }
 
 fn apply_eq(state: &mut DaemonState) {
-    if let Some(id) = &state.pw_module_id {
-        let _ = Command::new("pw-cli").arg("destroy").arg(id).output();
-        state.pw_module_id = None;
+    if let Some(mut child) = state.pw_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("Destroyed previous EQ process.");
     }
+    
     if !state.is_on { return; }
+    
     let preset_name = match &state.active_preset {
         Some(p) => p,
         None => return,
     };
+    
     let path = &state.config.presets[preset_name];
     let eq_data = fs::read_to_string(path).unwrap_or_default();
-    let nodes = parse_autoeq(&eq_data);
-    if nodes.is_empty() { return; }
+    let eq_config = parse_autoeq(&eq_data);
+    
+    let args_json = generate_pw_args(&eq_config);
+    
+    let conf_json = json!({
+        "context.modules": [
+            {
+                "name": "libpipewire-module-rt",
+                "flags": [ "ifexists", "nofail" ]
+            },
+            { "name": "libpipewire-module-protocol-native" },
+            { "name": "libpipewire-module-client-node" },
+            { "name": "libpipewire-module-adapter" },
+            {
+                "name": "libpipewire-module-filter-chain",
+                "args": args_json
+            }
+        ]
+    });
+    
     let conf_path = get_socket_path().with_extension("conf");
-    let conf_content = generate_pw_conf(&nodes);
-    fs::write(&conf_path, conf_content).unwrap();
-
-    let output = Command::new("pw-cli")
-        .args(&["load-module", "libpipewire-module-filter-chain", &format!("config.name={}", conf_path.display())])
-        .output();
-    if let Ok(out) = output {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(id) = stdout.split_whitespace().last() {
-            state.pw_module_id = Some(id.to_string());
+    if let Err(e) = fs::write(&conf_path, serde_json::to_string_pretty(&conf_json).unwrap()) {
+        println!("Failed to write conf file: {}", e);
+        return;
+    }
+    
+    let child = Command::new("pipewire")
+        .arg("-c")
+        .arg(&conf_path)
+        .spawn();
+        
+    match child {
+        Ok(child_proc) => {
+            println!("Successfully spawned EQ process (PID: {}).", child_proc.id());
+            state.pw_child = Some(child_proc);
         }
+        Err(e) => println!("Error spawning pipewire process: {}", e),
     }
 }
 
 struct EqNode { typ: String, freq: f32, gain: f32, q: f32 }
+struct EqConfig { preamp: f32, nodes: Vec<EqNode> }
 
-fn parse_autoeq(data: &str) -> Vec<EqNode> {
-    let re = Regex::new(r"Filter\s+\d+:\s+ON\s+(PK|LSC|HSC)\s+Fc\s+([0-9.]+)\s+Hz\s+Gain\s+([-0-9.]+)\s+dB\s+Q\s+([0-9.]+)").unwrap();
+fn parse_autoeq(data: &str) -> EqConfig {
+    let preamp_re = Regex::new(r"Preamp:\s+([-0-9.]+)\s+dB").unwrap();
+    let filter_re = Regex::new(r"Filter\s+\d+:\s+ON\s+(PK|LSC|HSC)\s+Fc\s+([0-9.]+)\s+Hz\s+Gain\s+([-0-9.]+)\s+dB\s+Q\s+([0-9.]+)").unwrap();
+    
+    let mut preamp = 0.0;
+    if let Some(cap) = preamp_re.captures(data) {
+        preamp = cap[1].parse().unwrap_or(0.0);
+    }
+
     let mut nodes = Vec::new();
-    for cap in re.captures_iter(data) {
+    for cap in filter_re.captures_iter(data) {
         let typ = match &cap[1] {
             "LSC" => "bq_lowshelf",
             "HSC" => "bq_highshelf",
@@ -226,19 +241,76 @@ fn parse_autoeq(data: &str) -> Vec<EqNode> {
             q: cap[4].parse().unwrap_or(1.0),
         });
     }
-    nodes
+    EqConfig { preamp, nodes }
 }
 
-fn generate_pw_conf(nodes: &[EqNode]) -> String {
-    let mut conf = String::from("filter.graph = {\n  nodes = [\n");
-    for (i, node) in nodes.iter().enumerate() {
-        conf.push_str(&format!(
-            "    {{ type = builtin label = biquad name = eq_node_{} control = {{ type = {} Freq = {} Gain = {} Q = {} }} }}\n",
-            i, node.typ, node.freq, node.gain, node.q
-        ));
+fn generate_pw_args(config: &EqConfig) -> serde_json::Value {
+    let mut pw_nodes = Vec::new();
+    let mut pw_links = Vec::new();
+
+    pw_nodes.push(json!({
+        "type": "builtin", "label": "bq_highshelf", "name": "preamp_L",
+        "control": { "Freq": 0.0, "Gain": config.preamp, "Q": 1.0 }
+    }));
+    pw_nodes.push(json!({
+        "type": "builtin", "label": "bq_highshelf", "name": "preamp_R",
+        "control": { "Freq": 0.0, "Gain": config.preamp, "Q": 1.0 }
+    }));
+
+    for (i, n) in config.nodes.iter().enumerate() {
+        pw_nodes.push(json!({
+            "type": "builtin", "label": n.typ, "name": format!("eq_node_L_{}", i),
+            "control": { "Freq": n.freq, "Gain": n.gain, "Q": n.q }
+        }));
+        pw_nodes.push(json!({
+            "type": "builtin", "label": n.typ, "name": format!("eq_node_R_{}", i),
+            "control": { "Freq": n.freq, "Gain": n.gain, "Q": n.q }
+        }));
     }
-    conf.push_str("  ]\n  inputs = [ \"eq_node_0:In\" ]\n");
-    conf.push_str(&format!("  outputs = [ \"eq_node_{}:Out\" ]\n", nodes.len() - 1));
-    conf.push_str("}\n");
-    conf
+
+    if !config.nodes.is_empty() {
+        pw_links.push(json!({ "output": "preamp_L:Out", "input": "eq_node_L_0:In" }));
+        pw_links.push(json!({ "output": "preamp_R:Out", "input": "eq_node_R_0:In" }));
+        
+        for i in 0..(config.nodes.len() - 1) {
+            pw_links.push(json!({ "output": format!("eq_node_L_{}:Out", i), "input": format!("eq_node_L_{}:In", i + 1) }));
+            pw_links.push(json!({ "output": format!("eq_node_R_{}:Out", i), "input": format!("eq_node_R_{}:In", i + 1) }));
+        }
+    }
+
+    let inputs = vec!["preamp_L:In", "preamp_R:In"];
+    
+    let outputs = if config.nodes.is_empty() {
+        vec!["preamp_L:Out".to_string(), "preamp_R:Out".to_string()]
+    } else {
+        vec![
+            format!("eq_node_L_{}:Out", config.nodes.len() - 1),
+            format!("eq_node_R_{}:Out", config.nodes.len() - 1)
+        ]
+    };
+
+    json!({
+        "node.description": "Nix-EQ",
+        "media.name": "Nix-EQ",
+        "filter.graph": {
+            "nodes": pw_nodes,
+            "links": pw_links,
+            "inputs": inputs,
+            "outputs": outputs
+        },
+        "capture.props": {
+            "node.name": "effect_input.nix_eq",
+            "media.class": "Audio/Sink",
+            "audio.channels": 2,
+            "audio.position": [ "FL", "FR" ],
+            "priority.session": 1500,
+            "priority.driver": 1500
+        },
+        "playback.props": {
+            "node.name": "effect_output.nix_eq",
+            "node.passive": true,
+            "audio.channels": 2,
+            "audio.position": [ "FL", "FR" ]
+        }
+    })
 }
