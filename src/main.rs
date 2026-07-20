@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::{PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -63,18 +63,23 @@ fn send_command(cmd: Commands) -> Result<()> {
     let mut stream = UnixStream::connect(&socket_path)
         .context("Daemon is not running. Start it with 'nix-eq daemon'")?;
     
-    let msg = serde_json::to_string(&cmd)?;
+    let msg = format!("{}\n", serde_json::to_string(&cmd)?);
     stream.write_all(msg.as_bytes())?;
     
+    let mut reader = BufReader::new(&stream);
     let mut response = String::new();
-    stream.read_to_string(&mut response)?;
+    reader.read_line(&mut response)?;
+    
     println!("{}", response.trim());
     Ok(())
 }
 
 fn run_daemon() -> Result<()> {
     let config_path = PathBuf::from("/etc/nix-eq.json");
-    let config_data = fs::read_to_string(config_path).context("Failed to read /etc/nix-eq.json")?;
+    let config_data = fs::read_to_string(&config_path).unwrap_or_else(|_| {
+        println!("Warning: Could not read {:?}. Proceeding with empty config.", config_path);
+        r#"{"presets": {}}"#.to_string()
+    });
     let config: DaemonConfig = serde_json::from_str(&config_data)?;
 
     let state = Arc::new(Mutex::new(DaemonState {
@@ -97,11 +102,19 @@ fn run_daemon() -> Result<()> {
             Ok(mut stream) => {
                 let state_clone = Arc::clone(&state);
                 thread::spawn(move || {
+                    let stream_clone = stream.try_clone().expect("Failed to clone stream");
+                    let mut reader = BufReader::new(stream_clone);
                     let mut buffer = String::new();
-                    if stream.read_to_string(&mut buffer).is_ok() {
-                        if let Ok(cmd) = serde_json::from_str::<Commands>(&buffer) {
-                            let response = handle_command(cmd, state_clone);
-                            let _ = stream.write_all(response.as_bytes());
+                    
+                    if reader.read_line(&mut buffer).is_ok() && !buffer.trim().is_empty() {
+                        match serde_json::from_str::<Commands>(&buffer) {
+                            Ok(cmd) => {
+                                let response = handle_command(cmd, state_clone);
+                                let _ = stream.write_all(format!("{}\n", response).as_bytes());
+                            }
+                            Err(e) => {
+                                let _ = stream.write_all(format!("Error parsing command: {}\n", e).as_bytes());
+                            }
                         }
                     }
                 });
@@ -152,7 +165,7 @@ fn handle_command(cmd: Commands, state: Arc<Mutex<DaemonState>>) -> String {
         }
         Commands::ListPresets => {
             let presets: Vec<String> = st.config.presets.keys().cloned().collect();
-            presets.join("\n")
+            if presets.is_empty() { "No presets configured".to_string() } else { presets.join("\n") }
         }
         Commands::ShowConfig { preset_name } => {
             if let Some(path) = st.config.presets.get(&preset_name) {
@@ -170,20 +183,15 @@ fn apply_eq(state: &mut DaemonState) {
         let _ = Command::new("pw-cli").arg("destroy").arg(id).output();
         state.pw_module_id = None;
     }
-
     if !state.is_on { return; }
-
     let preset_name = match &state.active_preset {
         Some(p) => p,
         None => return,
     };
-
     let path = &state.config.presets[preset_name];
     let eq_data = fs::read_to_string(path).unwrap_or_default();
-    
     let nodes = parse_autoeq(&eq_data);
     if nodes.is_empty() { return; }
-
     let conf_path = get_socket_path().with_extension("conf");
     let conf_content = generate_pw_conf(&nodes);
     fs::write(&conf_path, conf_content).unwrap();
@@ -191,7 +199,6 @@ fn apply_eq(state: &mut DaemonState) {
     let output = Command::new("pw-cli")
         .args(&["load-module", "libpipewire-module-filter-chain", &format!("config.name={}", conf_path.display())])
         .output();
-
     if let Ok(out) = output {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if let Some(id) = stdout.split_whitespace().last() {
@@ -205,7 +212,6 @@ struct EqNode { typ: String, freq: f32, gain: f32, q: f32 }
 fn parse_autoeq(data: &str) -> Vec<EqNode> {
     let re = Regex::new(r"Filter\s+\d+:\s+ON\s+(PK|LSC|HSC)\s+Fc\s+([0-9.]+)\s+Hz\s+Gain\s+([-0-9.]+)\s+dB\s+Q\s+([0-9.]+)").unwrap();
     let mut nodes = Vec::new();
-
     for cap in re.captures_iter(data) {
         let typ = match &cap[1] {
             "LSC" => "bq_lowshelf",
@@ -224,7 +230,6 @@ fn parse_autoeq(data: &str) -> Vec<EqNode> {
 }
 
 fn generate_pw_conf(nodes: &[EqNode]) -> String {
-    // Generates a PipeWire JSON-like config for filter-chain
     let mut conf = String::from("filter.graph = {\n  nodes = [\n");
     for (i, node) in nodes.iter().enumerate() {
         conf.push_str(&format!(
