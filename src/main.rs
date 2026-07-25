@@ -6,7 +6,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::Command;
@@ -65,9 +65,8 @@ fn send_command(cmd: Commands) -> Result<()> {
     let msg = format!("{}\n", serde_json::to_string(&cmd)?);
     stream.write_all(msg.as_bytes())?;
     
-    let mut reader = BufReader::new(&stream);
     let mut response = String::new();
-    reader.read_line(&mut response)?;
+    stream.read_to_string(&mut response)?;
     
     println!("{}", response.trim());
     Ok(())
